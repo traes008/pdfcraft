@@ -247,6 +247,16 @@ const NARROW_LEFT: [&str; 5] =
 const NARROW_RIGHT: [&str; 5] =
     ["while the right column of", "the page starts close by,", "nine points further along", "and reads after the whole", "left column has been read"];
 
+/// The first glyph of each line of [`narrow_columns`], in reading order: the left column's lines, then the right one's.
+fn narrow_line_starts() -> Vec<usize> {
+    let (mut starts, mut glyphs) = (Vec::new(), 0);
+    for line in NARROW_LEFT.iter().chain(&NARROW_RIGHT) {
+        starts.push(glyphs);
+        glyphs += line.len();
+    }
+    starts
+}
+
 /// A drag down the left of two columns set 9 pt apart stays in its column until the pointer has
 /// crossed the gutter: in the half of the gutter nearer the right column, and in the white after
 /// a line that falls short of the gutter. The nearest glyph is the right column's there, and
@@ -255,13 +265,7 @@ const NARROW_RIGHT: [&str; 5] =
 #[test]
 fn a_drag_stays_in_its_column_until_the_pointer_crosses_a_narrow_gutter() {
     let mut h = opened("columns.pdf", narrow_columns());
-    // The first glyph of each line, in reading order: the left column's lines, then the right one's.
-    let mut starts = Vec::new();
-    let mut glyphs = 0;
-    for line in NARROW_LEFT.iter().chain(&NARROW_RIGHT) {
-        starts.push(glyphs);
-        glyphs += line.len();
-    }
+    let starts = narrow_line_starts();
     let rect = |h: &Harness<'static, PdfCraftApp>, g: usize| h.state().views[0].glyph_screen_rect(0, g).expect("glyph on screen");
     let from = glyph(&h, 0) - vec2(4.0, 0.0);
     // The gutter, from the end of the left column's first line to the start of the right one's.
@@ -517,12 +521,7 @@ fn a_drag_held_in_its_column_beside_a_list_takes_no_rows_across_the_gutter() {
 #[test]
 fn a_shift_click_in_the_gutter_extends_to_the_nearest_text() {
     let mut h = opened("columns.pdf", narrow_columns());
-    let mut starts = Vec::new();
-    let mut glyphs = 0;
-    for line in NARROW_LEFT.iter().chain(&NARROW_RIGHT) {
-        starts.push(glyphs);
-        glyphs += line.len();
-    }
+    let starts = narrow_line_starts();
     let rect = |h: &Harness<'static, PdfCraftApp>, g: usize| h.state().views[0].glyph_screen_rect(0, g).expect("glyph on screen");
     // A selection in the left column, from the start of its fourth line into its last.
     let (from, to) = (glyph(&h, starts[3]) - vec2(4.0, 0.0), glyph(&h, starts[4] + 3));

@@ -2177,7 +2177,8 @@ fn columns_a_narrow_gutter_apart_keep_their_lines() {
         }
         assert_eq!(layout(v).plain_text(), expected, "row by row, {gutter} pt apart");
     }
-    // Three columns 9 pt apart, drawn row by row: the middle one is parted from both its neighbours.
+    // Three columns drawn row by row, 9 pt apart, and as narrow as 17 letters, 14 pt apart: the middle one is parted
+    // from both its neighbours.
     let third = [
         "and a third column stands",
         "beside the second one, as",
@@ -2185,13 +2186,16 @@ fn columns_a_narrow_gutter_apart_keep_their_lines() {
         "is to the first, and reads",
         "last, after the other two",
     ];
-    let mut v = Vec::new();
-    for row in 0..left.len() {
-        for (column, lines) in [left, right, third].iter().enumerate() {
-            word(&mut v, lines[row], 10.0 + 159.0 * column as f32, 10.0 + row as f32 * 12.0, 6.0);
+    for (letters, apart) in [(25, 159.0), (18, 122.0)] {
+        let columns = [left, right, third].map(|lines| lines.map(|line| line.get(..letters).unwrap_or(line).trim_end()));
+        let mut v = Vec::new();
+        for row in 0..left.len() {
+            for (column, lines) in columns.iter().enumerate() {
+                word(&mut v, lines[row], 10.0 + apart * column as f32, 10.0 + row as f32 * 12.0, 6.0);
+            }
         }
+        assert_eq!(layout(v).plain_text(), columns.concat().join("\n"), "three columns of {letters} letters");
     }
-    assert_eq!(layout(v).plain_text(), [left, right, third].concat().join("\n"), "three columns");
 }
 
 /// The right column's lines sit 3 pt lower than the left one's, as columns with different headings do. A short
@@ -2267,6 +2271,36 @@ fn a_right_aligned_column_beside_a_left_aligned_one_reads_by_itself() {
     assert!(last_left < first_right, "the right column is read before the left one: {text:?}");
 }
 
+/// Narrow columns of centred lines under a heading as wide as all of them: a line of the second column on a row the
+/// first one leaves empty belongs to the column it stands in, not to the first, whose block the heading made wide.
+/// Review on #9325.
+#[test]
+fn a_centred_line_stays_in_its_column_under_a_wide_heading() {
+    let mut v = Vec::new();
+    word(&mut v, "a heading set across both of the columns", 60.0, 10.0, 6.0);
+    let one = ["One a", "One bb bb", "One cc", "", "One d", "One eee ee"];
+    let two = ["Two a", "Two b", "Two cc cc", "Two dd", "Two e", "Two ff"];
+    for (column, centre) in [(one, 100.0), (two, 260.0)] {
+        for (row, s) in column.iter().enumerate() {
+            word(&mut v, s, centre - s.len() as f32 * 3.0, 22.0 + row as f32 * 12.0, 6.0);
+        }
+    }
+    let one: Vec<&str> = one.into_iter().filter(|s| !s.is_empty()).collect();
+    let expected = [&["a heading set across both of the columns"], one.as_slice(), &two].concat().join("\n");
+    assert_eq!(layout(v).plain_text(), expected);
+}
+
+/// The column beside a taller one starts at its top: with its heading, though the text further down it starts further
+/// left.
+#[test]
+fn a_column_starts_at_its_top_block() {
+    let mut v = Vec::new();
+    word(&mut v, "A heading", 40.0, 14.0, 6.0);
+    column(&mut v, &["The text", "below it"], 10.0, 50.0);
+    column(&mut v, &["The next", "column is", "a taller", "one than", "the first"], 200.0, 10.0);
+    assert_eq!(layout(v).plain_text(), "A heading\nThe text\nbelow it\nThe next\ncolumn is\na taller\none than\nthe first");
+}
+
 /// What a narrow gutter is not: a gap between two words of a justified line, even where two lines leave it at the
 /// same place, and the gap between the cells of a table.
 #[test]
@@ -2303,6 +2337,21 @@ fn wide_word_gaps_and_narrow_cells_are_no_gutter() {
         word(&mut v, qty, 49.0, 10.0 + row as f32 * 12.0, 6.0);
     }
     assert_eq!(layout(v).plain_text(), "Apple 12\nPears 07\nPlums 31\nLimes 44\nDates 65", "a table");
+    // Cells as long as the lines of a narrow column, in rows that stand apart as lines of running text never do.
+    let rows = [
+        ["Northern harbour", "opened last year"],
+        ["Old market place", "closed for works"],
+        ["The river garden", "opens in summer."],
+        ["Upper town hall,", "open all the day"],
+        ["Two small stores", "to let from May."],
+    ];
+    let mut v = Vec::new();
+    for (row, cells) in rows.iter().enumerate() {
+        for (cell, x) in cells.iter().zip([10.0, 130.0]) {
+            word(&mut v, cell, x, 10.0 + row as f32 * 24.0, 6.0);
+        }
+    }
+    assert_eq!(layout(v).plain_text(), rows.map(|cells| cells.join(" ")).join("\n"), "rows that stand apart");
 }
 
 /// One column of `lines` at `x`, the first at `y`, 12 pt apart.
@@ -2314,14 +2363,17 @@ fn column(v: &mut Vec<TextGlyph>, lines: &[&str], x: f32, y: f32) {
 
 /// Two columns of running text whose paragraphs start level (#3682): the second paragraph of the left column
 /// reads before the right column, and is no row with the paragraph beside it. Neither are three paragraphs level with
-/// three, nor two of which one starts level though the text above it ends a line higher.
+/// three, in columns 16 letters wide too, nor two of which one starts level though the text above it ends a line higher.
 #[test]
 fn paragraphs_level_across_a_gutter_are_no_rows() {
     let a = ["The first paragraph of the", "left column takes up three", "lines of running text and"];
     let b = ["the second one starts level", "with a paragraph beside it", "across the columns' gutter"];
     let c = ["The right column has a first", "paragraph too, and it reads", "after the whole left column"];
     let d = ["and so does its second, which", "starts where the left one's", "second paragraph starts too."];
-    let pages: [[Vec<&[&str]>; 2]; 3] = [[vec![&a, &b], vec![&c, &d]], [vec![&a, &b, &a], vec![&c, &d, &c]], [vec![&a, &b], vec![&c[..2], &d]]];
+    let e = ["Some lines of it", "are quite narrow", "with short words"];
+    let f = ["Here another one", "stands beside it", "at the same tops"];
+    let pages: [[Vec<&[&str]>; 2]; 4] =
+        [[vec![&a, &b], vec![&c, &d]], [vec![&a, &b, &a], vec![&c, &d, &c]], [vec![&e, &e, &e], vec![&f, &f, &f]], [vec![&a, &b], vec![&c[..2], &d]]];
     for page in pages {
         let mut v = Vec::new();
         for (paragraphs, x) in page.iter().zip([10.0, 200.0]) {
@@ -2350,12 +2402,15 @@ fn a_column_goes_on_below_a_figure_the_next_column_runs_past() {
         "beside a picture does, down",
         "to the bottom of the column.",
     ];
-    let mut v = Vec::new();
-    column(&mut v, &left, 10.0, 10.0);
-    column(&mut v, &caption, 10.0, 106.0);
-    column(&mut v, &first, 200.0, 10.0);
-    column(&mut v, &second, 200.0, 58.0);
-    assert_eq!(layout(v).plain_text(), [&left[..], &caption[..], &first[..], &second[..]].concat().join("\n"));
+    // The right column's lines level with the left one's, and 8 pt lower.
+    for lower in [0.0, 8.0] {
+        let mut v = Vec::new();
+        column(&mut v, &left, 10.0, 10.0);
+        column(&mut v, &caption, 10.0, 106.0);
+        column(&mut v, &first, 200.0, 10.0 + lower);
+        column(&mut v, &second, 200.0, 58.0 + lower);
+        assert_eq!(layout(v).plain_text(), [&left[..], &caption[..], &first[..], &second[..]].concat().join("\n"), "{lower} pt lower");
+    }
     // The same page without the second paragraph: the right column ends above the figure.
     let mut v = Vec::new();
     column(&mut v, &left, 10.0, 10.0);
@@ -2538,6 +2593,28 @@ fn a_gutter_found_on_other_lines_parts_a_line_without_text_around_it() {
     let expected: Vec<&str> = left[..4].iter().copied().chain(["(1)"]).chain(below).chain(beside.iter().map(String::as_str)).collect();
     assert_eq!(text, expected.join("\n"));
     assert!(!right.is_empty());
+    // The lone line at the top of the page, drawn before the lines that show the gutter: in one run with the right
+    // column's first line, and as a run of its own.
+    for by_rows in [true, false] {
+        let mut v = Vec::new();
+        for (row, s) in beside.iter().enumerate() {
+            match row.checked_sub(8).and_then(|k| left.get(k)) {
+                Some(s) => word(&mut v, s, 10.0, 10.0 + row as f32 * 12.0, 6.0),
+                None if row == 0 => word(&mut v, "(1)", 142.0, 10.0, 6.0),
+                None => {}
+            }
+            if by_rows {
+                word(&mut v, s, 169.0, 10.0 + row as f32 * 12.0, 6.0);
+            }
+        }
+        if !by_rows {
+            for (row, s) in beside.iter().enumerate() {
+                word(&mut v, s, 169.0, 10.0 + row as f32 * 12.0, 6.0);
+            }
+        }
+        let expected: Vec<&str> = ["(1)"].into_iter().chain(left).chain(beside.iter().map(String::as_str)).collect();
+        assert_eq!(layout(v).plain_text(), expected.join("\n"), "drawn row by row: {by_rows}");
+    }
 }
 
 /// A heading set larger than the text, level with a line of the other column. The columns are closer together than
@@ -2780,6 +2857,20 @@ fn a_drag_let_go_in_the_gutter_beside_a_formula_stays_in_its_column() {
     assert_eq!(t.visual_between(from, to, Some(167.0)), None);
 }
 
+/// A press between two lines of a column starts at one of them, though a line of the next column is level with it:
+/// an equation's number, alone at that column's edge. The white after a short line stays that line's, even where the
+/// lines are set so close that the ones above and below it nearly touch.
+#[test]
+fn a_press_between_two_lines_of_a_column_is_on_one_of_them() {
+    let at = |t: &PageText, x: f32, y: f32| t.nearest(x, y).and_then(|i| t.glyphs.get(i)).map(|g| (g.text.clone(), g.rect[1]));
+    assert_eq!(at(&column_beside_a_formula(172.0, 10.0), 197.0, 45.5), Some(("r".into(), 46.0)), "between the third line and the fourth");
+    let mut v = Vec::new();
+    for (row, s) in ["A line that runs on across", "ends here", "and the next one after it"].iter().enumerate() {
+        word(&mut v, s, 10.0, 10.0 + row as f32 * 8.0, 6.0);
+    }
+    assert_eq!(at(&layout(v), 121.0, 23.0), Some(("e".into(), 18.0)), "after the short line");
+}
+
 /// The glyphs of two formulas as a typesetter draws them, each as its left edge, top, width and height in tenths
 /// of a point: one in the left column, a row of three fractions with its number "(5)" at the column's edge, and
 /// one in the right column, with its number at that column's edge. Numerators stand above the baseline,
@@ -2996,15 +3087,37 @@ fn blank_paragraphs_level_across_the_gutter_are_no_rows() {
 }
 
 /// A running head over the right column and a footer under the left one stand apart from the columns' lines:
-/// the head is read first and the footer last, not between the two columns.
+/// the head is read first and the footer last, not between the two columns. With a head over each column too.
 #[test]
 fn a_running_head_and_a_footer_are_not_read_between_the_columns() {
-    let mut v = formula_page();
-    letters(&mut v, 380.0, 563.0, 245.0);
-    letters(&mut v, 49.0, 240.0, 470.0);
-    let t = layout(v);
-    assert_eq!(t.glyphs.first().map(|g| g.rect[1]), Some(245.0), "the running head is read first");
-    assert_eq!(t.glyphs.last().map(|g| g.rect[1]), Some(470.0), "the footer is read last");
+    for heads in 1..=2 {
+        let mut v = formula_page();
+        letters(&mut v, 380.0, 563.0, 245.0);
+        letters(&mut v, 49.0, 240.0, 470.0);
+        if heads == 2 {
+            letters(&mut v, 49.0, 232.0, 245.0);
+        }
+        let t = layout(v);
+        assert_eq!(t.glyphs.first().map(|g| g.rect[1]), Some(245.0), "a running head is read first, {heads} of them");
+        assert_eq!(t.glyphs.last().map(|g| g.rect[1]), Some(470.0), "the footer is read last, {heads} heads");
+    }
+}
+
+/// Two stories one below the other, the first under a lead set across both of its columns: its second column is read
+/// before the story below, though that one's first column goes on where the first story's did.
+#[test]
+fn a_story_under_a_lead_across_its_columns_is_read_before_the_one_below() {
+    let lead = ["The lead of a story runs across both of its columns, on", "two lines right above the text that is set in the columns"];
+    let (left, right) = NARROW_COLUMNS;
+    let left_below = ["Another story is below it", "and it has two columns as", "the one above has, so its"];
+    let right_below = ["second column is the last", "text to be read, after it", "has been read on the left"];
+    let mut v = Vec::new();
+    column(&mut v, &lead, 10.0, 10.0);
+    for (x, story, below) in [(10.0, left, left_below), (169.0, right, right_below)] {
+        column(&mut v, &story, x, 34.0);
+        column(&mut v, &below, x, 130.0);
+    }
+    assert_eq!(layout(v).plain_text(), [&lead[..], &left, &right, &left_below, &right_below].concat().join("\n"));
 }
 
 /// Table cells padded with spaces to a fixed width, as wide as running text: the row reads across, as it did
@@ -4039,6 +4152,79 @@ fn table() -> PageText {
         word(&mut v, qty, 100.0, y, 6.0);
     }
     layout(v)
+}
+
+/// Cells close enough together that each row is one line: a drag down one column takes that column's cells, and one
+/// into another column takes the rows. Review on #9325.
+#[test]
+fn a_drag_down_a_column_of_close_cells_takes_that_column() {
+    let page = |rows: &[[&str; 3]], at: [f32; 3]| {
+        let mut v = Vec::new();
+        for (row, cells) in rows.iter().enumerate() {
+            for (cell, x) in cells.iter().zip(at) {
+                word(&mut v, cell, x, 10.0 + row as f32 * 14.0, 6.0);
+            }
+        }
+        layout(v)
+    };
+    let drag = |t: &PageText, from: (f32, f32), to: (f32, f32)| {
+        let (a, h) = (t.nearest(from.0, from.1).unwrap(), t.nearest(to.0, to.1).unwrap());
+        t.visual_between(a, h, Some(to.0)).map_or_else(|| t.text_of(a.min(h)..a.max(h) + 1), |rows| t.column_text(&rows))
+    };
+    let t = page(&[["D0", "E0", "F0"], ["D1", "E1", "F1"], ["D2", "E2", "F2"], ["D3", "E3", "F3"]], [10.0, 40.0, 70.0]);
+    assert_eq!(t.plain_text().lines().count(), 4, "each row is one line");
+    for (column, name) in ["D", "E", "F"].iter().enumerate() {
+        let (left, right) = (11.0 + column as f32 * 30.0, 21.0 + column as f32 * 30.0);
+        let whole = [0, 1, 2, 3].map(|row| format!("{name}{row}")).join("\n");
+        assert_eq!(drag(&t, (left, 15.0), (right, 57.0)), whole, "down {name}");
+        assert_eq!(drag(&t, (right, 57.0), (left, 15.0)), whole, "up {name}");
+        // Let go in the white beside the cell, and over two rows only.
+        assert_eq!(drag(&t, (left, 15.0), (right + 5.0, 57.0)), whole, "down {name}, past the cell");
+        assert_eq!(drag(&t, (left, 29.0), (right, 43.0)), format!("{name}1\n{name}2"), "two rows of {name}");
+    }
+    assert_eq!(drag(&t, (11.0, 15.0), (81.0, 57.0)), t.plain_text(), "across the columns");
+    // The space after a cell's word is no second word.
+    let spaced = page(&[["D0 ", "E0 ", "F0 "], ["D1 ", "E1 ", "F1 "], ["D2 ", "E2 ", "F2 "]], [10.0, 40.0, 70.0]);
+    assert_eq!(drag(&spaced, (41.0, 15.0), (51.0, 43.0)), "E0 \nE1 \nE2", "cells that end in a space");
+    // Code set in three parts is no table, nor is a table of contents: some of their parts are several words, and
+    // the drag takes the lines.
+    let code = [["let width", "= wide();", "// in px"], ["let depth", "= deep();", "// in px"], ["let gamma", "= gray();", "// in 1s"]];
+    let code = page(&code, [10.0, 78.0, 146.0]);
+    assert_eq!(drag(&code, (11.0, 15.0), (11.0, 43.0)), "let width = wide(); // in px\nlet depth = deep(); // in px\nl");
+    let contents = page(&[["1", "The start", "5"], ["2", "More of it", "17"], ["3", "The ending", "31"]], [10.0, 34.0, 112.0]);
+    assert_eq!(drag(&contents, (11.0, 15.0), (11.0, 43.0)), "1 The start 5\n2 More of it 17\n3");
+    // Nor is a list of single words, each on a row of its own, set at three depths.
+    let tree = page(&[["one", "", ""], ["", "two", ""], ["", "", "three"], ["four", "", ""]], [10.0, 60.0, 110.0]);
+    assert_eq!(drag(&tree, (11.0, 15.0), (31.0, 57.0)), "one\ntwo\nthree\nfour");
+}
+
+/// A drag from one column into the next, past a heading centred over the gutter: the rest of the first column and the
+/// start of the second, in reading order. Rows would mix the two, line by line. Review on #9325.
+#[test]
+fn a_drag_past_a_heading_over_the_gutter_mixes_no_columns() {
+    for gutter in [9.0, 40.0] {
+        // Two sections of six rows: a left column ragged on its left and a right one ragged on its right.
+        let mut v = Vec::new();
+        for section in 0..2 {
+            let y = 10.0 + section as f32 * 84.0;
+            word(&mut v, "A HEADING", 173.0 + gutter / 2.0, y, 6.0);
+            for row in 0..6 {
+                let (l, r) = (20 + row * 5 % 11, 20 + row * 7 % 11);
+                let y = y + 12.0 + row as f32 * 12.0;
+                word(&mut v, &"l".repeat(l), 200.0 - l as f32 * 6.0, y, 6.0);
+                word(&mut v, &"r".repeat(r), 200.0 + gutter, y, 6.0);
+            }
+        }
+        let t = layout(v);
+        // From the first section's fifth row to the second section's second one, and back.
+        let (left, right) = (190.0, 210.0 + gutter);
+        let (a, h) = (t.nearest(left, 75.0).unwrap(), t.nearest(right, 123.0).unwrap());
+        let read = t.text_of(a..h + 1);
+        assert!(read.lines().all(|line| !(line.contains('l') && line.contains('r'))), "{read}");
+        for (a, h, x) in [(a, h, right), (h, a, left)] {
+            assert_eq!(t.visual_between(a, h, Some(x)).map(|rows| t.column_text(&rows)), None, "{gutter} pt apart");
+        }
+    }
 }
 
 /// Issue #740: a column selection takes only what is inside the rectangle.

@@ -58,6 +58,12 @@ fn quad_contains(quad: &[[f32; 2]; 4], x: f32, y: f32) -> bool {
     positive != negative
 }
 
+/// The squared distance from the centre of glyph `g` to a point.
+fn centre_distance(g: &TextGlyph, x: f32, y: f32) -> f32 {
+    let (cx, cy) = (g.quad.iter().map(|q| q[0]).sum::<f32>() / 4.0, g.quad.iter().map(|q| q[1]).sum::<f32>() / 4.0);
+    (cx - x).powi(2) + (cy - y).powi(2)
+}
+
 /// Whether glyph `b`'s text runs across glyph `a`'s lines: turned more than half a quarter turn
 /// from them, either way, as a stamp set up the gutter or margin is beside upright columns.
 /// Upside-down text runs along the same lines.
@@ -242,7 +248,8 @@ impl PageText {
     /// a longer cell in the next row does not win; but a point in the leading right beside another
     /// line, parted by a gutter (see [`Self::gutter_between`]) from the row level with it, takes
     /// that line: between two lines of one column, it is not taken by another column's line that
-    /// different baselines put level. Nor is a point beside a barcode drawn with a font taken by
+    /// different baselines put level. Where both lines run past the point, that needs no gutter: the
+    /// number of an equation in the next column stands alone. Nor is a point beside a barcode drawn with a font taken by
     /// the code's row level with it, nor by text that runs across the nearest text's lines: a
     /// stamp set up the gutter is level with every line beside it, and is no row of theirs.
     pub fn nearest(&self, x: f32, y: f32) -> Option<usize> {
@@ -256,16 +263,12 @@ impl PageText {
 
     /// [`Self::nearest`], of the glyphs `keep` passes.
     fn nearest_where(&self, x: f32, y: f32, keep: impl Fn(&TextGlyph) -> bool) -> Option<usize> {
-        let centre_distance = |g: &TextGlyph| {
-            let (cx, cy) = (g.quad.iter().map(|q| q[0]).sum::<f32>() / 4.0, g.quad.iter().map(|q| q[1]).sum::<f32>() / 4.0);
-            (cx - x).powi(2) + (cy - y).powi(2)
-        };
         let inside = self
             .glyphs
             .iter()
             .enumerate()
             .filter(|(_, g)| keep(g) && quad_contains(&g.quad, x, y))
-            .min_by(|a, b| centre_distance(a.1).total_cmp(&centre_distance(b.1)))
+            .min_by(|a, b| centre_distance(a.1, x, y).total_cmp(&centre_distance(b.1, x, y)))
             .map(|(i, _)| i);
         if inside.is_some() {
             return inside;
@@ -292,10 +295,23 @@ impl PageText {
                 // on one of them when it is over the code.
                 let off_barcode = self.line_span(r).is_some_and(|(r0, r1)| !(r0..=r1).contains(&x))
                     && self.line_of.get(r).is_some_and(|l| self.barcode_lines().contains(l));
-                Some(if off_barcode || (beside && self.gutter_between(g, from, x, y - reach, y + reach, h)) { i } else { r })
+                let level = self.line_span(r);
+                let its_own = beside
+                    && (level.is_some_and(|span| self.between_lines(n, x, y, span)) || self.gutter_between(g, from, x, y - reach, y + reach, h));
+                Some(if off_barcode || its_own { i } else { r })
             }
             (on_row, any) => on_row.or(any).map(|(i, _, _)| i),
         }
+    }
+
+    /// Whether a view-space point lies between two lines that run glyph `of`'s way, one above it and one below, that
+    /// both run past it, while the line from `r0` to `r1` level with it stands wholly beside them: another column's.
+    fn between_lines(&self, of: &TextGlyph, x: f32, y: f32, (r0, r1): (f32, f32)) -> bool {
+        let lines = self.line_boxes(of);
+        let past = || lines.iter().map(|(_, r)| r).filter(|r| (r[0]..=r[2]).contains(&x));
+        let above = past().filter(|r| r[3] <= y).max_by(|a, b| a[3].total_cmp(&b[3]));
+        let below = past().filter(|r| r[1] >= y).min_by(|a, b| a[1].total_cmp(&b[1]));
+        above.zip(below).is_some_and(|(a, b)| [a, b].iter().all(|r| r1 <= r[0] || r0 >= r[2]))
     }
 
     /// Of the glyphs `keep` passes, the one nearest to a view-space point in the row level with it,
@@ -321,8 +337,7 @@ impl PageText {
             } else {
                 0.0
             };
-            let (cx, cy) = (g.quad.iter().map(|q| q[0]).sum::<f32>() / 4.0, g.quad.iter().map(|q| q[1]).sum::<f32>() / 4.0);
-            let c = (cx - x).powi(2) + (cy - y).powi(2);
+            let c = centre_distance(g, x, y);
             if dy == 0.0 && closer(on_row, dx, c) {
                 on_row = Some((i, dx, c));
             }
@@ -372,11 +387,9 @@ impl PageText {
             return false;
         }
         let Some(height) = self.text_height_near(y, (h.rect[3] - h.rect[1]) * GUTTER_ROWS) else { return false };
-        let lines = self.line_boxes(h);
-        let barcodes = self.barcode_lines();
-        let pieces = lines.iter().filter(|(l, _)| !barcodes.contains(l)).map(|(_, r)| Piece { x0: r[0], ink: r[2], cy: (r[1] + r[3]) / 2.0 });
+        let pieces = self.pieces(&self.line_boxes(h));
         // Where the text beyond the pointer begins, on the lines around it: the next column's edge.
-        let near = pieces.clone().filter(|p| (p.cy - y).abs() <= height * COLUMN_ROWS);
+        let near = pieces.iter().filter(|p| (p.cy - y).abs() <= height * COLUMN_ROWS);
         let after = x > h1;
         let beyond = if after {
             near.filter(|p| p.x0 >= x).map(|p| p.x0).min_by(f32::total_cmp)
@@ -387,7 +400,7 @@ impl PageText {
         // The line's own start is where its column's lines reach to; before the line, any column ends there.
         let (start, gap) = if after { (h0, (h1, beyond)) } else { (f32::NEG_INFINITY, (beyond, h0)) };
         let mut work = usize::MAX;
-        gutter_in(pieces, start, gap, y, height, &mut work).is_some_and(|(g0, g1)| if after { x <= g1 } else { x >= g0 })
+        gutter_in(pieces.iter().copied(), start, gap, y, height, &mut work).is_some_and(|(g0, g1)| if after { x <= g1 } else { x >= g0 })
     }
 
     /// Whether glyph `hit` is on a line set up the side of the lines that run glyph `a`'s way: it
@@ -411,27 +424,8 @@ impl PageText {
         if quad_contains(&h.quad, x, y) && !h.text.trim().is_empty() {
             return None;
         }
-        // The hit's line lies wholly right or left of the anchor's: another column.
-        let ((a0, a1), (h0, h1)) = (self.line_span(anchor)?, self.line_span(hit)?);
-        let leftward = h0 >= a1;
-        if !leftward && h1 > a0 {
-            return None;
-        }
-        let (start, gap) = if leftward { (a0, (a1, h0)) } else { (h0, (h1, a0)) };
-        // The gutter between them, as the layout finds it ([`gutter_in`]) from the lines around the
-        // pointer or, where a figure, a formula or the end of a column leaves too few there, from
-        // those around where the drag began.
         let lines = self.line_boxes(a);
-        let barcodes = self.barcode_lines();
-        let pieces = lines.iter().filter(|(l, _)| !barcodes.contains(l)).map(|(_, r)| Piece { x0: r[0], ink: r[2], cy: (r[1] + r[3]) / 2.0 });
-        // Measured by the text around each place: a page's larger print elsewhere, or a heading the drag
-        // began on, is not the measure of the columns.
-        let mut work = usize::MAX;
-        let places = [(y, h.rect[3] - h.rect[1]), ((a.rect[1] + a.rect[3]) / 2.0, a.rect[3] - a.rect[1])];
-        let (g0, g1) = places.into_iter().find_map(|(cy, own)| {
-            let height = self.text_height_near(cy, own * GUTTER_ROWS)?;
-            gutter_in(pieces.clone(), start, gap, cy, height, &mut work)
-        })?;
+        let (leftward, (g0, g1)) = self.gutter_apart(anchor, hit, y, &lines)?;
         // Past the gutter the pointer is in the next column, beside its text there too.
         let crossed = if leftward { x > g1 } else { x < g0 };
         if crossed {
@@ -439,6 +433,7 @@ impl PageText {
         }
         // The anchor's column: the glyphs on its side of the gutter, but for the lines that end
         // before the anchor's line starts (or start after it ends), which are a column further on.
+        let (a0, a1) = self.line_span(anchor)?;
         let middle = (g0 + g1) / 2.0;
         let spans: HashMap<u32, (f32, f32)> = lines.iter().map(|&(l, r)| (l, (r[0], r[2]))).collect();
         let in_column = |i: usize, g: &TextGlyph| {
@@ -449,6 +444,37 @@ impl PageText {
         };
         let (on_row, any) = self.closest(if leftward { x.min(g0) } else { x.max(g1) }, y, in_column);
         on_row.or(any).map(|(i, _, _)| i)
+    }
+
+    /// The gutter between two columns of running text ([`gutter_in`]) that parts the lines of glyphs `anchor` and
+    /// `other`, one of which lies wholly beside the other, and whether the anchor's is the one on its left. It is found
+    /// from the `lines` ([`Self::line_boxes`]) around height `y` or, where a figure, a formula or the end of a column
+    /// leaves too few there, from those around the anchor.
+    fn gutter_apart(&self, anchor: usize, other: usize, y: f32, lines: &[(u32, [f32; 4])]) -> Option<(bool, (f32, f32))> {
+        let (a, o) = (self.glyphs.get(anchor)?, self.glyphs.get(other)?);
+        let ((a0, a1), (o0, o1)) = (self.line_span(anchor)?, self.line_span(other)?);
+        let leftward = o0 >= a1;
+        if !leftward && o1 > a0 {
+            return None;
+        }
+        let (start, gap) = if leftward { (a0, (a1, o0)) } else { (o0, (o1, a0)) };
+        let pieces = self.pieces(lines);
+        // Measured by the text around each place: a page's larger print elsewhere, or a heading the drag
+        // began on, is not the measure of the columns.
+        let mut work = usize::MAX;
+        let places = [(y, o.rect[3] - o.rect[1]), ((a.rect[1] + a.rect[3]) / 2.0, a.rect[3] - a.rect[1])];
+        let gutter = places.into_iter().find_map(|(cy, own)| {
+            let height = self.text_height_near(cy, own * GUTTER_ROWS)?;
+            gutter_in(pieces.iter().copied(), start, gap, cy, height, &mut work)
+        })?;
+        Some((leftward, gutter))
+    }
+
+    /// The `lines` ([`Self::line_boxes`]) that a gutter is looked for between: all but the rows of a barcode drawn
+    /// with a font.
+    fn pieces(&self, lines: &[(u32, [f32; 4])]) -> Vec<Piece> {
+        let barcodes = self.barcode_lines();
+        lines.iter().filter(|(l, _)| !barcodes.contains(l)).map(|(_, r)| Piece { x0: r[0], ink: r[2], cy: (r[1] + r[3]) / 2.0 }).collect()
     }
 
     /// Each line's visible text, in reading order: the line and the box around its ink. Only the
@@ -582,6 +608,9 @@ impl PageText {
     /// space) when known, ended past the end of both of them. `None` otherwise
     /// (running text, a drag down one article or table column): the reading-order range is the
     /// answer.
+    ///
+    /// In a table set so close that each row is one line, reading order takes whole rows, so a drag that
+    /// stays in one of its columns takes that column's cells ([`Self::cell_column`]).
     pub fn visual_between(&self, anchor: usize, head: usize, head_x: Option<f32>) -> Option<Vec<usize>> {
         let (a, h) = (self.glyphs.get(anchor)?, self.glyphs.get(head)?);
         if self.line_of.get(anchor)? == self.line_of.get(head)? {
@@ -601,6 +630,12 @@ impl PageText {
         // One row: each one's centre lies within the other's height.
         let within = |y: f32, g: &TextGlyph| (g.rect[1]..=g.rect[3]).contains(&y);
         let one_row = within(centre(upper), lower) && within(centre(lower), upper);
+        if !strays
+            && !one_row
+            && let Some(cells) = self.cell_column(anchor, head)
+        {
+            return Some(cells);
+        }
         let spans = self.line_span(anchor).zip(self.line_span(head));
         // From the anchor to where the pointer ended (or the head glyph), across a gutter no text
         // of these rows crosses: another column. Word gaps in a column, however wide a justified
@@ -613,6 +648,11 @@ impl PageText {
         let strip = self.gutter_strip(a, from, to_x, top, bottom, a.rect[3] - a.rect[1]);
         let other_column = strip.is_some();
         if !strays && (one_row || !other_column) {
+            return None;
+        }
+        // A heading centred over the gutter between two columns of running text leaves no such strip: reading order
+        // carries the text on there too.
+        if !one_row && !other_column && self.gutter_apart(anchor, head, centre(h), &self.line_boxes(a)).is_some() {
             return None;
         }
         // From one column of running text into the next, reading order carries the text on (the
@@ -690,6 +730,73 @@ impl PageText {
         (!picked.is_empty()).then_some(picked)
     }
 
+    /// What a drag over several lines from glyph `anchor` to glyph `head` selects when it stays in one column of a
+    /// table set so close that each row is one line ([`Self::close_columns`]): that column's cells, where reading order
+    /// takes the rows. Such a table has [`COLUMN_LINES`] rows or more, so a drag over two needs a third beside them.
+    fn cell_column(&self, anchor: usize, head: usize) -> Option<Vec<usize>> {
+        let a = self.glyphs.get(anchor)?;
+        let gap = (a.rect[3] - a.rect[1]) * CLOSE_CELL_GAP;
+        let (from, to) = (anchor.min(head), anchor.max(head));
+        let mut rows = vec![self.line_at(from)?];
+        while let Some(&(_, last)) = rows.last()
+            && last < to
+        {
+            rows.push(self.line_at(last + 1)?);
+        }
+        let columns = if rows.len() >= COLUMN_LINES {
+            self.close_columns(&rows, gap)?
+        } else {
+            let (above, below) = (rows.first()?.0.checked_sub(1), rows.last()?.1 + 1);
+            let third = [above, Some(below)].into_iter().flatten().filter_map(|i| self.line_at(i));
+            third.map(|row| [&rows[..], &[row]].concat()).find_map(|rows| self.close_columns(&rows, gap))?
+        };
+        // The column a glyph is in: the white after a cell is the cell's.
+        let column = |i: usize| self.glyphs.get(i).and_then(|g| columns.iter().rposition(|c| c.0 <= (g.rect[0] + g.rect[2]) / 2.0));
+        let own = column(anchor)?;
+        (column(head) == Some(own)).then(|| (from..=to).filter(|&i| column(i) == Some(own)).collect())
+    }
+
+    /// The columns of a table whose `rows`, each its line's first and last glyph, have cells `gap` apart or more, as
+    /// their left and right edges: [`CLOSE_COLUMNS`] or more, parted by strips that wide that no text enters.
+    /// [`ROW_CELLS`] of the rows have cells side by side, and as many of the cells are a single word or number. The
+    /// parts of a line of code or of a contents entry are several words, and spaces that align them fill the gap.
+    fn close_columns(&self, rows: &[(usize, usize)], gap: f32) -> Option<Vec<(f32, f32)>> {
+        // Each cell's left and right edges, and whether it is one word.
+        let mut cells: Vec<(f32, f32, bool)> = Vec::new();
+        let mut split = 0;
+        for &(first, last) in rows {
+            let (before, mut reach, mut space) = (cells.len(), f32::NEG_INFINITY, false);
+            let line = self.glyphs.get(first..=last)?.iter().zip(self.space_before.get(first..=last)?);
+            for (g, &spaced) in line.skip_while(|(g, _)| g.text.trim().is_empty()) {
+                space |= spaced;
+                if g.text.trim().is_empty() {
+                    space = true;
+                } else {
+                    match cells.last_mut() {
+                        Some(cell) if g.rect[0] - reach < gap => *cell = (cell.0, cell.1.max(g.rect[2]), cell.2 && !space),
+                        _ => cells.push((g.rect[0], g.rect[2], true)),
+                    }
+                    space = false;
+                }
+                reach = reach.max(g.rect[2]);
+            }
+            split += usize::from(cells.len() > before + 1);
+        }
+        let most = |n: usize, of: usize| n as f32 >= of as f32 * ROW_CELLS;
+        if !most(split, rows.len()) || !most(cells.iter().filter(|c| c.2).count(), cells.len()) {
+            return None;
+        }
+        cells.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut columns: Vec<(f32, f32)> = Vec::new();
+        for (x0, x1, _) in cells {
+            match columns.last_mut() {
+                Some(column) if x0 - column.1 < gap => column.1 = column.1.max(x1),
+                _ => columns.push((x0, x1)),
+            }
+        }
+        (columns.len() >= CLOSE_COLUMNS).then_some(columns)
+    }
+
     /// Whether two of the lines `glyphs` fall on sit side by side on one row, as table cells do.
     /// Only the first [`SIDE_BY_SIDE_LINES`] lines are compared.
     fn side_by_side(&self, glyphs: &[usize]) -> bool {
@@ -755,9 +862,8 @@ impl PageText {
     /// baselines need not line up). The gap a justified line leaves between two words has only
     /// that line beyond it, and a strip narrower than `width` has fewer lines with words on both
     /// sides of it than lines ending before it or starting after it: two lines of a justified
-    /// paragraph may leave such a gap in the same place. The rows
-    /// are those of the text that runs glyph `of`'s way: a stamp set up the gutter, across them,
-    /// is not text of theirs in it.
+    /// paragraph may leave such a gap in the same place. The rows are those of the text that runs
+    /// glyph `of`'s way: a stamp set up the gutter, across them, is not text of theirs in it.
     fn gutter_between(&self, of: &TextGlyph, x0: f32, x1: f32, top: f32, bottom: f32, width: f32) -> bool {
         self.gutter_strip(of, x0, x1, top, bottom, width).is_some()
     }
@@ -770,28 +876,7 @@ impl PageText {
         if !(hi - lo >= narrowest && width > 0.0) {
             return None;
         }
-        let centre = |g: &TextGlyph| (g.rect[1] + g.rect[3]) / 2.0;
-        // The rows' glyphs as (centre, left, right), top to bottom, without the spaces that start or end a line:
-        // the space between two words is part of its line, the one after its last word reaches into the gutter.
-        let mut rows: Vec<(f32, f32, f32)> = Vec::new();
-        // Each line's ink in those rows, from its left end to its right.
-        let mut inks: Vec<(f32, f32)> = Vec::new();
-        let mut i = 0;
-        while let Some(&line) = self.line_of.get(i) {
-            let end = i + self.line_of.get(i..).map_or(1, |rest| rest.iter().take_while(|l| **l == line).count()).max(1);
-            let glyphs = self.glyphs.get(i..end).unwrap_or_default();
-            let visible = |g: &TextGlyph| !g.text.trim().is_empty() && !runs_across(of, g);
-            if let (Some(first), Some(last)) = (glyphs.iter().position(visible), glyphs.iter().rposition(visible)) {
-                let inner = glyphs.get(first..=last).unwrap_or_default();
-                let before = rows.len();
-                rows.extend(inner.iter().filter(|g| (top..=bottom).contains(&centre(g))).map(|g| (centre(g), g.rect[0], g.rect[2])));
-                if let Some(ink) = rows.get(before..).filter(|added| !added.is_empty()) {
-                    inks.push(ink.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, r), &(_, a, b)| (l.min(a), r.max(b))));
-                }
-            }
-            i = end;
-        }
-        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (rows, inks) = self.rows_between(of, top, bottom);
         // Two lines of text on each side of the strip g0..g1: glyphs whose centres lie within half
         // a width of the previous one's (rows is sorted by centre) are on its line.
         let lines_beside = |side: &dyn Fn(f32, f32) -> bool| {
@@ -833,6 +918,33 @@ impl PageText {
             covered = covered.max(s1);
         }
         (wide_enough(covered, hi) && parted(covered, hi)).then_some((covered, hi))
+    }
+
+    /// The rows between `top` and `bottom`: the glyphs whose centres lie there. Only the lines that run glyph `of`'s
+    /// way, without the spaces that start or end them: the space between two words is part of its line, the one after
+    /// its last word reaches into the gutter.
+    fn rows_between(&self, of: &TextGlyph, top: f32, bottom: f32) -> Rows {
+        let (mut rows, mut inks) = (Vec::new(), Vec::new());
+        let mut rest = 0;
+        while let Some((first, last)) = self.line_at(rest) {
+            rest = last + 1;
+            let line = self.glyphs.get(first..=last).unwrap_or_default();
+            let visible = |g: &TextGlyph| !g.text.trim().is_empty() && !runs_across(of, g);
+            let (Some(start), Some(end)) = (line.iter().position(visible), line.iter().rposition(visible)) else { continue };
+            let mut ink = (f32::INFINITY, f32::NEG_INFINITY);
+            for g in line.get(start..=end).unwrap_or_default() {
+                let cy = (g.rect[1] + g.rect[3]) / 2.0;
+                if (top..=bottom).contains(&cy) {
+                    rows.push((cy, g.rect[0], g.rect[2]));
+                    ink = (ink.0.min(g.rect[0]), ink.1.max(g.rect[2]));
+                }
+            }
+            if ink.0 <= ink.1 {
+                inks.push(ink);
+            }
+        }
+        rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        (rows, inks)
     }
 
     /// Whether the lines between `top` and `bottom` on each side of the gutter `g0..g1` are
@@ -1003,6 +1115,10 @@ impl PageText {
 /// A glyph near a point (`PageText::closest`): its index, its distance and its centre's distance.
 type Closest = (usize, f32, f32);
 
+/// The rows between two heights (`PageText::rows_between`): each glyph's centre, left edge and right edge, from top to
+/// bottom, and each line's ink from its left end to its right.
+type Rows = (Vec<(f32, f32, f32)>, Vec<(f32, f32)>);
+
 /// Line heights above and below a point (or a one-row drag) looked over for a gutter.
 const GUTTER_ROWS: f32 = 4.0;
 /// The share of a row selection's visual rows that must have cells side by side for the rows to be
@@ -1011,6 +1127,10 @@ const ROW_CELLS: f32 = 0.75;
 /// A gap of this many line heights between two glyphs of a row parts two cells (a word gap is
 /// about a third of a line height).
 const ROW_CELL_GAP: f32 = 2.0;
+/// The cells of a table whose rows are one line each are at least this many line heights apart.
+const CLOSE_CELL_GAP: f32 = 1.2;
+/// Such a table has at least this many columns: two are as likely a list and its numbers, or labels and their values.
+const CLOSE_COLUMNS: usize = 3;
 /// Running text is at least this many line heights wide; terms, labels and narrow cells are not.
 const RUNNING_TEXT_EMS: f32 = 8.0;
 /// The share of a column's width its running text's lines may fall short of its edges by.

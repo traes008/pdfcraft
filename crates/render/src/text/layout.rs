@@ -1,10 +1,10 @@
 use super::device::{DIRECTION_TOLERANCE, Drawn, WORD_GAP};
 use super::order::{
-    COLUMN_EMS, COLUMN_LINES, COLUMN_ROWS, GUTTER_MIN, Gap, Gutters, NONE, Piece, REDRAW_CANDIDATES, Run, SAME_LINE_GAP, Scratch, Seg, fingerprint,
-    ink_of, is_script_on, mark_barcode_rows, measure_cluster_gaps, parted_by_gutter, place_glyphs, redraws, restarts_run, reverse_rtl, same_line,
+    COLUMN_EMS, COLUMN_LINES, COLUMN_ROWS, GUTTER_MIN, Gap, Gutter, Gutters, NONE, Piece, REDRAW_CANDIDATES, Run, SAME_LINE_GAP, Scratch, Seg,
+    fingerprint, ink_of, is_script_on, mark_barcode_rows, measure_cluster_gaps, parted_by_gutter, place_glyphs, redraws, restarts_run, reverse_rtl,
+    same_line,
 };
 use super::{HashMap, HashSet, PageText, TextGlyph};
-use std::cell::LazyCell;
 
 /// Glyphs in reading order, as indices into the page's glyphs, with their lines and word gaps.
 pub(super) struct Flow {
@@ -187,9 +187,11 @@ pub(super) fn union(a: &mut [f32; 4], b: &[f32; 4]) {
 ///    line heights wide with three lines of running text on each side (`gutter_in`): a segment that
 ///    runs across one is cut there, and neither a line nor a sub- or superscript is merged across one,
 ///    but for a table cell padded with spaces up to the next cell of its row.
-/// 2. *Blocks:* segments stacked with line-sized gaps and overlapping horizontally.
+/// 2. *Blocks:* segments stacked with line-sized gaps and overlapping horizontally. Under a line as wide as two
+///    columns, a segment goes to the block whose last line stands over it.
 /// 3. *Block order:* repeatedly take the top-most remaining block, preferring a block to its left
-///    that overlaps it vertically (so columns read left, then right). A column goes on first (#3658):
+///    that overlaps it vertically (so columns read left, then right), from the top of the left-most
+///    such column. A column goes on first (#3658):
 ///    the nearest block below the last one, overlapping it horizontally and at most 2.5 heights of
 ///    its last line below it, comes next, unless an unread block sits above it in its own span, sits
 ///    beside it on its left, or shares its first line (the first lines overlap by at least 30% of the
@@ -213,8 +215,7 @@ pub(super) fn union(a: &mut [f32; 4], b: &[f32; 4]) {
 ///    just before it, to its right and less than [`SAME_LINE_GAP`] heights away, continues that line
 ///    after a space (a label and its value, words drawn out of order or in another size). A block of
 ///    several lines does so only after a one-line block narrower than [`SAME_LINE_GAP`] heights (a
-///    label): beside a wider one, or the last line of a column, it is the next column. No block
-///    continues a line across a gutter.
+///    label): beside a wider one, or the last line of a column, it is the next column.
 pub fn layout(glyphs: Vec<TextGlyph>) -> PageText {
     let (order, line_of, space_before) = arrange(&glyphs);
     let mut slots: Vec<Option<TextGlyph>> = glyphs.into_iter().map(Some).collect();
@@ -507,18 +508,24 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
     let mut blocks: Vec<(Vec<usize>, [f32; 4])> = Vec::new();
     for si in by_top {
         let s = &segs[si];
-        let target = blocks.iter().position(|(members, bb)| {
-            let Some(&m) = members.last() else { return false };
-            let last = &segs[m];
-            let vgap = s.bbox[1] - last.bbox[3];
+        let overlaps = |bb: &[f32; 4]| {
             let overlap = s.bbox[2].min(bb[2]) - s.bbox[0].max(bb[0]);
             let minw = (s.bbox[2] - s.bbox[0]).min(bb[2] - bb[0]).max(1.0);
+            overlap > minw * 0.3
+        };
+        let last_line = |b: usize| blocks.get(b).and_then(|(members, _)| members.last()).and_then(|&m| segs.get(m));
+        let mut goes_on = (0..blocks.len()).filter(|&b| {
+            let Some(last) = last_line(b) else { return false };
+            let vgap = s.bbox[1] - last.bbox[3];
             vgap > -last.h * 0.5
                 && vgap < last.h.max(s.h) * 1.1
-                && overlap > minw * 0.3
+                && overlaps(&blocks[b].1)
                 && (last.h / s.h - 1.0).abs() < 0.6
                 && last.barcode == s.barcode
         });
+        // The first block whose last line stands over this one, else the first at all: a heading set across several
+        // columns makes the block of the first one as wide as all of them.
+        let target = goes_on.clone().find(|&b| last_line(b).is_some_and(|last| overlaps(&last.bbox))).or_else(|| goes_on.next());
         match target {
             Some(b) => {
                 blocks[b].0.push(si);
@@ -543,16 +550,9 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
     // The box of a block's first line. Every block is created with one segment, so the block's own box is a fallback
     // that is never used.
     let first_line = |b: usize| blocks[b].0.first().and_then(|&s| segs.get(s)).map_or(blocks[b].1, |s| s.bbox);
-    let first_seg = |b: usize| blocks.get(b).and_then(|(members, _)| members.first()).and_then(|&s| segs.get(s));
     // Whether two blocks whose first lines sit level are parted by a gutter, found once for each pair.
     let mut level_parted: HashMap<(usize, usize), bool> = HashMap::new();
-    // Whether a block has any visible glyph.
-    let inked: Vec<bool> = blocks.iter().map(|(members, _)| members.iter().any(|&s| segs.get(s).is_some_and(|s| s.ink.is_finite()))).collect();
-    let ink_of_block = block_inks(&blocks, &segs);
-    // The columns the gutters found so far part, worked out again when another gutter is found.
-    let mut columns: Bands = (usize::MAX, Vec::new());
-    // The tables among the blocks, worked out when they are first asked for.
-    let tables = LazyCell::new(|| Tables::new(&segs, &blocks));
+    let mut columns = Columns::new(&segs, &blocks);
     while let Some(&top) = remaining.iter().min_by(|a, b| blocks[**a].1[1].total_cmp(&blocks[**b].1[1])) {
         // A column goes on past a paragraph gap (#3658): the nearest block below the one just read that overlaps it
         // horizontally comes next, if the gap above it is at most two and a half heights of the last line read (a
@@ -581,7 +581,7 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
                     let minw = (cb[2] - cb[0]).min(pb[2] - pb[0]).max(1.0);
                     // A block of blanks is not where a column goes on: the space a word processor draws for an
                     // empty paragraph beside a figure would lead it away from the caption below.
-                    cb[1] >= pb[3] - tol && overlap > minw * 0.3 && inked.get(c).copied().unwrap_or(true)
+                    cb[1] >= pb[3] - tol && overlap > minw * 0.3 && columns.inked(c)
                 })
                 .min_by(|a, b| blocks[*a].1[1].total_cmp(&blocks[*b].1[1]))?;
             let cb = blocks[c].1;
@@ -600,7 +600,7 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
             let mut above: Option<usize> = None;
             for &r in &remaining {
                 // A block of blanks (the spaces a word processor draws for empty paragraphs) holds up no column.
-                if r == c || !inked.get(r).copied().unwrap_or(true) {
+                if r == c || !columns.inked(r) {
                     continue;
                 }
                 let rb = blocks[r].1;
@@ -608,12 +608,13 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
                 let shared = rl[3].min(cl[3]) - rl[1].max(cl[1]);
                 // Two paragraphs or headings that start level across a gutter, one in each column, are no row, unless
                 // the columns are a table's.
-                let row = shared > 0.3 * (rl[3] - rl[1]).max(cl[3] - cl[1])
-                    && !across(&cl, &rl)
-                    && (!*level_parted
-                        .entry(pair(c, r))
-                        .or_insert_with(|| first_seg(c).zip(first_seg(r)).is_some_and(|(a, b)| parted_by_gutter(&segs, a, b, &mut gutters)))
-                        || tables.share(c, r));
+                let mut parted = || {
+                    across(&cl, &rl)
+                        || *level_parted.entry(pair(c, r)).or_insert_with(|| {
+                            columns.first_seg(c).zip(columns.first_seg(r)).is_some_and(|(a, b)| parted_by_gutter(&segs, a, b, &mut gutters))
+                        })
+                };
+                let row = shared > 0.3 * (rl[3] - rl[1]).max(cl[3] - cl[1]) && (!parted() || columns.tables().share(c, r));
                 if beside_left(&cb, &rb) || row {
                     return None;
                 }
@@ -633,22 +634,17 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
         });
         let pick = next_in_column.unwrap_or_else(|| {
             let tb = blocks[top].1;
-            remaining
-                .iter()
-                .copied()
-                .filter(|c| beside_left(&tb, &blocks[*c].1))
-                .min_by(|a, b| blocks[*a].1[0].total_cmp(&blocks[*b].1[0]))
-                .unwrap_or(top)
+            let beside = || remaining.iter().copied().filter(|c| beside_left(&tb, &blocks[*c].1));
+            let Some(left) = beside().min_by(|a, b| blocks[*a].1[0].total_cmp(&blocks[*b].1[0])) else { return top };
+            // The left-most column starts at its top-most block, which may start further right than one below it.
+            let lb = blocks[left].1;
+            beside()
+                .filter(|c| blocks[*c].1[0] < lb[2] && blocks[*c].1[2] > lb[0])
+                .min_by(|a, b| blocks[*a].1[1].total_cmp(&blocks[*b].1[1]))
+                .unwrap_or(left)
         });
         // A column is read to its end before the next one (#3682).
-        let pick = column_first(
-            (&blocks, &segs),
-            (&ink_of_block, &inked),
-            &remaining,
-            (&mut columns, &mut gutters, &tables),
-            block_order.last().copied(),
-            pick,
-        );
+        let pick = columns.column_first(&remaining, &mut gutters, block_order.last().copied(), pick);
         remaining.retain(|r| *r != pick);
         block_order.push(pick);
     }
@@ -752,7 +748,7 @@ fn arrange(glyphs: &[TextGlyph]) -> (Vec<usize>, Vec<u32>, Vec<bool>) {
                 reverse_rtl(&glyphs, &sc.anchor, &mut sc.logical, &mut spaces);
             }
             let idx: &[usize] = if has_rtl { &sc.logical } else { &sc.placed };
-            let joined = joins_line(&segs, last, si, k == 0, blocks[b].0.len() > 1, has_rtl, &mut gutters);
+            let joined = joins_line(&segs, last, si, k == 0, blocks[b].0.len() > 1, has_rtl);
             let start = order.len();
             order.extend_from_slice(idx);
             // `spaces[0]` stays false: the first glyph of a segment never takes a space, unless it joins a line.
@@ -792,22 +788,14 @@ fn put_on_line(line_of: &mut Vec<u32>, space_before: &mut [bool], glyphs: std::o
 /// apart than [`same_line`] allows unless the left one fills its column. Right-to-left lines are
 /// left alone: their blocks still read left first. A row of a barcode drawn with a font joins no
 /// line of text, nor text a code row.
-fn joins_line<'s>(
-    segs: &'s [Seg],
-    last: Option<(usize, bool, bool)>,
-    si: usize,
-    first: bool,
-    paragraph: bool,
-    has_rtl: bool,
-    gutters: &mut Gutters,
-) -> Option<&'s Seg> {
+fn joins_line(segs: &[Seg], last: Option<(usize, bool, bool)>, si: usize, first: bool, paragraph: bool, has_rtl: bool) -> Option<&Seg> {
     let (p, p_rtl, p_alone) = last?;
     if !first || p_rtl || has_rtl {
         return None;
     }
     let (p, s) = (segs.get(p)?, segs.get(si)?);
     let label = p_alone && p.bbox[2] - p.bbox[0] < SAME_LINE_GAP * p.h;
-    (same_line(p, s) && (!paragraph || label) && p.barcode == s.barcode && !parted_by_gutter(segs, p, s, gutters)).then_some(p)
+    (same_line(p, s) && (!paragraph || label) && p.barcode == s.barcode).then_some(p)
 }
 
 /// Whether segments `a` and `b` sit on one baseline, in sizes alike, and nearly touch, or `a` is a cell padded
@@ -910,8 +898,8 @@ fn split_at_gutters(glyphs: &[&TextGlyph], height: &dyn Fn(usize) -> f32, segs: 
     for _ in 0..2 {
         for (j, cut) in jumps.iter().zip(&mut cut) {
             let (Some(s), Some(before), Some(after)) = (segs.get(j.seg), pieces.get(j.before), pieces.get(j.before + 1)) else { continue };
-            let gap = Gap { start: before.x0, from: before.ink, to: after.x0, end: after.ink };
-            *cut = *cut || gutters.between(pieces.iter().copied(), gap, s.cy(), s.h).is_some();
+            let gap = Gap { before: (before.x0, before.ink), after: (after.x0, after.ink), cy: s.cy(), heights: (s.h, s.h) };
+            *cut = *cut || gutters.between(pieces.iter().copied(), gap).is_some();
         }
     }
     if !cut.contains(&true) {
@@ -957,58 +945,102 @@ fn seg_of(glyphs: &[&TextGlyph], height: &dyn Fn(usize) -> f32, run: Run) -> Opt
 /// A block: its segments, and the box around them.
 type Block = (Vec<usize>, [f32; 4]);
 
-/// [`column_bands`], with how many gutters they were worked out from.
-type Bands = (usize, Vec<[f32; 3]>);
-
-/// Each block's visible text, from its left edge to its right: the blanks that end a line reach into the gutter.
-/// A block of blanks spans its box.
-fn block_inks(blocks: &[Block], segs: &[Seg]) -> Vec<(f32, f32)> {
-    blocks
-        .iter()
-        .map(|(members, bb)| {
-            let ink = members.iter().filter_map(|&s| segs.get(s)).filter(|s| s.ink.is_finite());
-            let (x0, x1) = ink.fold((f32::INFINITY, f32::NEG_INFINITY), |(x0, x1), s| (x0.min(s.ink_start), x1.max(s.ink)));
-            if x0 <= x1 { (x0, x1) } else { (bb[0], bb[2]) }
-        })
-        .collect()
+/// The blocks as the columns of running text they stand in, for the block order to read a column to its end.
+struct Columns<'a> {
+    segs: &'a [Seg],
+    blocks: &'a [Block],
+    /// Each block's visible text, from its left edge to its right: the blanks that end a line reach into the gutter.
+    /// `None` for a block of blanks.
+    inks: Vec<Option<(f32, f32)>>,
+    /// The [`column_bands`] of the first gutters found whose columns are read one after the other, and how many
+    /// gutters those were.
+    bands: (Vec<Band>, usize),
+    /// See [`Self::tables`].
+    tables: Option<Tables>,
 }
 
-/// [`column_bands`] of the gutters `found`, but for those between two columns of a table, kept in `columns` with how
-/// many gutters they were worked out from: worked out again when another gutter has been found.
-fn column_bands_again(columns: &mut Bands, segs: &[Seg], found: &[[f32; 4]], in_table: impl Fn(&[f32; 3]) -> bool) {
-    if columns.0 != found.len() {
-        let mut bands = column_bands(segs, found);
-        bands.retain(|band| !in_table(band));
-        *columns = (found.len(), bands);
+impl<'a> Columns<'a> {
+    fn new(segs: &'a [Seg], blocks: &'a [Block]) -> Self {
+        let ink = |(members, _): &Block| {
+            let visible = members.iter().filter_map(|&s| segs.get(s)).filter(|s| s.ink.is_finite());
+            visible.map(|s| (s.ink_start, s.ink)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+        };
+        Columns { segs, blocks, inks: blocks.iter().map(ink).collect(), bands: (Vec::new(), 0), tables: None }
     }
-}
 
-/// The block to read next where `pick` is the block order's choice after block `last`: `pick`, or the block that
-/// [`before_next_column`] puts before it. A block whose first line is level with the one just read, with no gutter
-/// found between the two, is the next cell of its row, and stays `pick`; so do the cells of a table whose rows are
-/// several lines high ([`Tables`]).
-fn column_first(
-    (blocks, segs): (&[Block], &[Seg]),
-    inks: (&[(f32, f32)], &[bool]),
-    remaining: &[usize],
-    (columns, gutters, tables): (&mut Bands, &mut Gutters, &LazyCell<Tables, impl FnOnce() -> Tables>),
-    last: Option<usize>,
-    pick: usize,
-) -> usize {
-    let first_seg = |b: usize| blocks.get(b).and_then(|(members, _)| members.first()).and_then(|&s| segs.get(s));
-    if let Some((a, b)) = last.and_then(first_seg).zip(first_seg(pick))
-        && level(&a.bbox, &b.bbox)
-        && !parted_by_gutter(segs, a, b, gutters)
-    {
-        return pick;
+    /// The first line of block `b`.
+    fn first_seg(&self, b: usize) -> Option<&'a Seg> {
+        self.blocks.get(b).and_then(|(members, _)| members.first()).and_then(|&s| self.segs.get(s))
     }
-    column_bands_again(columns, segs, gutters.found(), |band| tables.across(blocks, inks.0, band));
-    before_next_column(blocks, inks, remaining, &columns.1, pick)
-}
 
-/// Whether two lines' boxes are level: they share at least 30% of the taller one's height.
-fn level(a: &[f32; 4], b: &[f32; 4]) -> bool {
-    a[3].min(b[3]) - a[1].max(b[1]) > 0.3 * (a[3] - a[1]).max(b[3] - b[1])
+    /// Whether block `b` has any visible text.
+    fn inked(&self, b: usize) -> bool {
+        self.inks.get(b).is_some_and(Option::is_some)
+    }
+
+    /// The tables among the blocks, worked out when they are first asked for.
+    fn tables(&mut self) -> &Tables {
+        self.tables.get_or_insert_with(|| Tables::new(self.segs, self.blocks))
+    }
+
+    /// The block to read next where `pick` is the block order's choice after block `last`: `pick`, or the block that
+    /// [`Self::before_next_column`] puts before it. A block whose first line is level with the one just read, with no
+    /// gutter found between the two, is the next cell of its row, and stays `pick`.
+    fn column_first(&mut self, remaining: &[usize], gutters: &mut Gutters, last: Option<usize>, pick: usize) -> usize {
+        if let Some(last) = last
+            && let (Some(a), Some(b)) = (self.first_seg(last), self.first_seg(pick))
+            && level(&a.bbox, &b.bbox)
+            && !parted_by_gutter(self.segs, a, b, gutters)
+        {
+            return pick;
+        }
+        let found = gutters.found();
+        if self.bands.1 != found.len() {
+            let mut bands = column_bands(self.segs, found);
+            bands.retain(|band| self.parts_columns(band));
+            self.bands = (bands, found.len());
+        }
+        self.before_next_column(remaining, pick)
+    }
+
+    /// Whether the columns beside the gutter of `band` are read one after the other. A block stacked across it (a
+    /// heading over both and the lines set with it, or text the blocks could not tell apart by column) leaves no
+    /// column to finish, and a table with a column on either side of it is read by rows.
+    fn parts_columns(&mut self, band: &Band) -> bool {
+        let (mut left, mut right) = (Vec::new(), Vec::new());
+        for (b, ((_, bb), ink)) in self.blocks.iter().zip(&self.inks).enumerate() {
+            match *ink {
+                Some((x0, x1)) if bb[1] < band.bottom && bb[3] > band.top => {
+                    if x1 <= band.mid {
+                        left.push(b);
+                    } else if x0 >= band.mid {
+                        right.push(b);
+                    } else {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        !self.tables().any_across(&left, &right)
+    }
+
+    /// The block to read before block `pick`, or `pick` itself: a block of the column right of the gutter between two
+    /// columns of running text waits for the unread blocks left of that gutter, top-most first. Each formula set
+    /// between a column's paragraphs otherwise ends its block there, and the page reads in bands, a stretch of the
+    /// left column and then of the right one.
+    fn before_next_column(&self, remaining: &[usize], pick: usize) -> usize {
+        let Some(&(_, pb)) = self.blocks.get(pick) else { return pick };
+        let ink = |b: usize| self.inks.get(b).copied().flatten();
+        let start = ink(pick).map_or(pb[0], |(x0, _)| x0);
+        let beside = self.bands.0.iter().filter(|band| start >= band.mid && band.holds(&pb));
+        let mut left = beside.filter_map(|band| {
+            let unread = remaining.iter().filter(|&&r| r != pick && ink(r).is_some_and(|(_, x1)| x1 <= band.mid));
+            let boxes = unread.filter_map(|&r| Some((r, self.blocks.get(r)?.1))).filter(|(_, bb)| band.holds(bb));
+            boxes.min_by(|(_, a), (_, b)| a[1].total_cmp(&b[1]).then(a[0].total_cmp(&b[0])))
+        });
+        left.next().map_or(pick, |(r, _)| r)
+    }
 }
 
 /// Two columns are a table's when they share at least this many rows with uneven ends ([`Tables`]).
@@ -1071,14 +1103,10 @@ impl Tables {
         self.column.get(a).zip(self.column.get(b)).is_some_and(|(&a, &b)| self.pairs.contains(&pair(a, b)))
     }
 
-    /// Whether a table has columns on both sides of the gutter of `band` ([`column_bands`]), where the columns beside
-    /// that gutter stand.
-    fn across(&self, blocks: &[Block], inks: &[(f32, f32)], &[mid, y0, y1]: &[f32; 3]) -> bool {
-        let columns = |on_side: &dyn Fn(&(f32, f32)) -> bool| {
-            let beside = blocks.iter().zip(inks).zip(&self.column).filter(|(((_, bb), ink), _)| bb[1] < y1 && bb[3] > y0 && on_side(ink));
-            beside.map(|(_, &column)| column).collect::<HashSet<_>>()
-        };
-        let (left, right) = (columns(&|ink| ink.1 <= mid), columns(&|ink| ink.0 >= mid));
+    /// Whether one of the blocks `left` and one of the blocks `right` stand in two columns of one table.
+    fn any_across(&self, left: &[usize], right: &[usize]) -> bool {
+        let columns = |blocks: &[usize]| blocks.iter().filter_map(|&b| self.column.get(b).copied()).collect::<HashSet<_>>();
+        let (left, right) = (columns(left), columns(right));
         self.pairs.iter().any(|(a, b)| (left.contains(a) && right.contains(b)) || (left.contains(b) && right.contains(a)))
     }
 }
@@ -1088,40 +1116,36 @@ fn pair(a: usize, b: usize) -> (usize, usize) {
     (a.min(b), a.max(b))
 }
 
-/// The block to read before block `pick`, or `pick` itself: a block of the column right of the gutter between two
-/// columns of running text (`bands`, as [`column_bands`] gives them) waits for the unread blocks left of that
-/// gutter, top-most first. Each formula set between a column's paragraphs otherwise ends its block there, and the
-/// page reads in bands, a stretch of the left column and then of the right one. `inks` are each block's visible
-/// text from its left edge to its right, and whether it has any.
-fn before_next_column(blocks: &[Block], (inks, inked): (&[(f32, f32)], &[bool]), remaining: &[usize], bands: &[[f32; 3]], pick: usize) -> usize {
-    let level = |b: usize, y0: f32, y1: f32| blocks.get(b).is_some_and(|(_, bb)| (y0..=y1).contains(&((bb[1] + bb[3]) / 2.0)));
-    let has_ink = |b: usize| inked.get(b).copied().unwrap_or(false);
-    let top_left = |b: usize| blocks.get(b).map_or((f32::INFINITY, f32::INFINITY), |(_, bb)| (bb[1], bb[0]));
-    bands
-        .iter()
-        .filter(|&&[mid, y0, y1]| inks.get(pick).is_some_and(|ink| ink.0 >= mid) && level(pick, y0, y1))
-        .find_map(|&[mid, y0, y1]| {
-            // A block stacked across the gutter beside the columns (a heading over both and the lines set with it,
-            // or text the blocks could not tell apart by column) leaves no column to finish: the order stays.
-            let stacked_across = blocks
-                .iter()
-                .enumerate()
-                .any(|(r, (_, rb))| has_ink(r) && inks.get(r).is_some_and(|ink| ink.0 < mid && ink.1 > mid) && rb[1] < y1 && rb[3] > y0);
-            if stacked_across {
-                return None;
-            }
-            let left = |r: &usize| *r != pick && has_ink(*r) && inks.get(*r).is_some_and(|ink| ink.1 <= mid) && level(*r, y0, y1);
-            remaining.iter().copied().filter(left).min_by(|a, b| {
-                let ((ay, ax), (by, bx)) = (top_left(*a), top_left(*b));
-                ay.total_cmp(&by).then(ax.total_cmp(&bx))
-            })
-        })
-        .unwrap_or(pick)
+/// Whether two lines' boxes are level: they share at least 30% of the taller one's height.
+fn level(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    a[3].min(b[3]) - a[1].max(b[1]) > 0.3 * (a[3] - a[1]).max(b[3] - b[1])
 }
 
-/// Where each gutter of `found` (its edges and its stretch of the page, as [`Gutters::found`] gives them) parts
-/// two columns of running text: its middle, and the top and bottom of the stretch where the columns stand side
-/// by side. From the leftmost gutter to the rightmost.
+/// Where a gutter parts two columns of running text: its middle, and the top and bottom of the stretch where the
+/// columns stand side by side.
+struct Band {
+    mid: f32,
+    top: f32,
+    bottom: f32,
+}
+
+impl Band {
+    /// Whether a box's middle is level with the columns.
+    fn holds(&self, bb: &[f32; 4]) -> bool {
+        (self.top..=self.bottom).contains(&((bb[1] + bb[3]) / 2.0))
+    }
+}
+
+/// A line of one of the columns beside a gutter: its box's top and bottom, its height, and whether it is left of the
+/// gutter.
+struct ColumnLine {
+    top: f32,
+    bottom: f32,
+    h: f32,
+    left: bool,
+}
+
+/// Where the gutters `found` part two columns of running text, from the leftmost to the rightmost.
 ///
 /// The columns' lines are those at least [`COLUMN_EMS`] heights wide that lie wholly on one side of the gutter
 /// within its stretch, [`COLUMN_LINES`] or more a side, as long as the next line of either column follows within
@@ -1129,81 +1153,65 @@ fn before_next_column(blocks: &[Block], (inks, inked): (&[(f32, f32)], &[bool]),
 /// side by side from where the second of the two columns starts, down to the last line of either. A header above
 /// the columns and a footer below them are outside that stretch; so are the text beside a figure at the top of
 /// one column, a panel above the columns, and a table of narrow cells below them.
-fn column_bands(segs: &[Seg], found: &[[f32; 4]]) -> Vec<[f32; 3]> {
-    let mut bands: Vec<[f32; 3]> = Vec::new();
-    for &[lo, hi, top, bottom] in found {
-        let mid = (lo + hi) / 2.0;
-        // The columns' lines as (top, bottom, height, whether left of the gutter), top to bottom.
-        let mut lines: Vec<(f32, f32, f32, bool)> = segs
+fn column_bands(segs: &[Seg], found: &[Gutter]) -> Vec<Band> {
+    let mut bands: Vec<Band> = Vec::new();
+    for gutter in found {
+        let mid = (gutter.left + gutter.right) / 2.0;
+        let mut lines: Vec<ColumnLine> = segs
             .iter()
-            .filter(|s| !s.barcode && s.ink.is_finite() && s.ink - s.ink_start >= s.h * COLUMN_EMS && top < s.cy() && s.cy() < bottom)
+            .filter(|s| !s.barcode && s.ink.is_finite() && s.ink - s.ink_start >= s.h * COLUMN_EMS && gutter.top < s.cy() && s.cy() < gutter.bottom)
             // Beside the gutter: it lies closer to the line's end (or start) than half the line is wide. Text
             // further off, under or over another column of a page set in panels, is not this column's.
             .filter(|s| {
                 let half = (s.ink - s.ink_start) / 2.0;
-                (s.ink <= mid && lo - s.ink <= half) || (s.ink_start >= mid && s.ink_start - hi <= half)
+                (s.ink <= mid && gutter.left - s.ink <= half) || (s.ink_start >= mid && s.ink_start - gutter.right <= half)
             })
-            .map(|s| (s.bbox[1], s.bbox[3], s.h, s.ink <= mid))
+            .map(|s| ColumnLine { top: s.bbox[1], bottom: s.bbox[3], h: s.h, left: s.ink <= mid })
             .collect();
-        lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+        lines.sort_by(|a, b| a.top.total_cmp(&b.top));
         // Each run of lines with no gap of more than `COLUMN_ROWS` heights in it.
-        let mut start = 0;
-        while start < lines.len() {
-            let mut end = start + 1;
-            let mut reach = lines[start].1;
-            while let Some(&(y0, y1, _, _)) = lines.get(end) {
-                let h = lines.get(end - 1).map_or(0.0, |l| l.2);
-                if y0 - reach > h * COLUMN_ROWS {
-                    break;
-                }
-                reach = reach.max(y1);
-                end += 1;
-            }
-            let run = without_stray_ends(lines.get(start..end).unwrap_or_default());
-            let first = |left: bool| run.iter().find(|l| l.3 == left).map(|l| l.0);
-            let count = |left: bool| run.iter().filter(|l| l.3 == left).count();
-            if let (Some(a), Some(b)) = (first(true), first(false))
-                && count(true) >= COLUMN_LINES
-                && count(false) >= COLUMN_LINES
+        let mut rest = lines.as_slice();
+        while let Some(first) = rest.first() {
+            let mut reach = first.bottom;
+            let goes_on = |pair: &&[ColumnLine]| {
+                let [line, next] = pair else { return false };
+                let near = next.top - reach <= line.h * COLUMN_ROWS;
+                reach = reach.max(next.bottom);
+                near
+            };
+            let (run, after) = rest.split_at(1 + rest.windows(2).take_while(goes_on).count());
+            rest = after;
+            let run = without_stray_ends(run);
+            let column = |left: bool| run.iter().filter(move |l| l.left == left);
+            if let (Some(a), Some(b)) = (column(true).next(), column(false).next())
+                && column(true).count().min(column(false).count()) >= COLUMN_LINES
             {
-                bands.push([mid, a.max(b), run.iter().fold(f32::NEG_INFINITY, |y, l| y.max(l.1))]);
+                bands.push(Band { mid, top: a.top.max(b.top), bottom: run.iter().fold(f32::NEG_INFINITY, |y, l| y.max(l.bottom)) });
             }
-            start = end;
         }
     }
-    bands.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    bands.sort_by(|a, b| a.mid.total_cmp(&b.mid));
     bands
 }
 
-/// A line that stands this many of its heights clear of the columns' other lines, above them or below, is not
-/// one of theirs: a running head over one column, a footer under one.
+/// A line that stands more than this many of its heights clear of the columns' other lines, above them or below, is
+/// not one of theirs: a running head over one column, a footer under one.
 const STRAY_LINE_GAP: f32 = 2.0;
 
-/// `lines` (each a line's top, bottom, height and whether it is left of the gutter, top to bottom) without the
-/// lines at its start and end that stand apart: a first line more than [`STRAY_LINE_GAP`] heights above the next
-/// line of its own column, with no line of the other column that high, and a last line as far below. A running
-/// head at the top of the right column would otherwise be read between the two columns, and so would a footer at
-/// the bottom of the left one.
-fn without_stray_ends(mut lines: &[(f32, f32, f32, bool)]) -> &[(f32, f32, f32, bool)] {
-    while let Some((&(_, y1, h, left), rest)) = lines.split_first() {
-        let clear = y1 + h * STRAY_LINE_GAP;
-        let own = rest.iter().filter(|l| l.3 == left).map(|l| l.0).fold(f32::INFINITY, f32::min);
-        let other = rest.iter().filter(|l| l.3 != left).map(|l| l.0).fold(f32::INFINITY, f32::min);
-        if own > clear && other > clear && !rest.is_empty() {
-            lines = rest;
-        } else {
-            break;
-        }
+/// `lines`, from top to bottom, without the ones at either end that stand clear of all the others
+/// ([`STRAY_LINE_GAP`]). A running head at the top of the right column would otherwise be read between the two
+/// columns, and so would a footer at the bottom of the left one.
+fn without_stray_ends(mut lines: &[ColumnLine]) -> &[ColumnLine] {
+    while let [head, rest @ ..] = lines
+        && rest.first().is_some_and(|next| next.top > head.bottom + head.h * STRAY_LINE_GAP)
+    {
+        lines = rest;
     }
-    while let Some((&(y0, _, h, left), rest)) = lines.split_last() {
-        let clear = y0 - h * STRAY_LINE_GAP;
-        let own = rest.iter().filter(|l| l.3 == left).map(|l| l.1).fold(f32::NEG_INFINITY, f32::max);
-        let other = rest.iter().filter(|l| l.3 != left).map(|l| l.1).fold(f32::NEG_INFINITY, f32::max);
-        if own < clear && other < clear && !rest.is_empty() {
-            lines = rest;
-        } else {
-            break;
-        }
+    while let [rest @ .., foot] = lines
+        && !rest.is_empty()
+        && rest.iter().all(|l| l.bottom < foot.top - foot.h * STRAY_LINE_GAP)
+    {
+        lines = rest;
     }
     lines
 }
@@ -1249,15 +1257,8 @@ fn gutter_beside(
     let reaches_down = |low: f32| low >= bottom - h * COLUMN_ROWS;
     let (after, before) = (if reaches_down(right_low) { after } else { 0 }, if reaches_down(left_low) { before } else { 0 });
     gutters.spend(segs.len());
-    let cy = (last[1] + last[3]) / 2.0;
-    if after >= COLUMN_LINES
-        && let Some(gutter) = gutters.between(pieces(), Gap { start: x0, from: x1, to: right.0, end: right.1 }, cy, h)
-    {
-        return Some(gutter);
-    }
-    if before < COLUMN_LINES {
-        return None;
-    }
+    let mut between = |before, after| gutters.between(pieces(), Gap { before, after, cy: (last[1] + last[3]) / 2.0, heights: (h, h) });
+    let beyond = if after >= COLUMN_LINES { between((x0, x1), right) } else { None };
     // The text on the left is itself what the gap follows.
-    gutters.between(pieces(), Gap { start: left.1, from: left.0, to: x0, end: x1 }, cy, h)
+    beyond.or_else(|| if before >= COLUMN_LINES { between((left.1, left.0), (x0, x1)) } else { None })
 }
